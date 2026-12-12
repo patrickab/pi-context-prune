@@ -96,6 +96,7 @@ What the summary holds:
 - Only what your replies to the user do not already say: they stay in context.
 - Keep: exact paths, values, commands and error text; pitfalls and what fixes them; decisions, why, and what they overturned; what is still open or unverified.
 - Drop: each step taken and failed attempts that teach nothing; file contents already written to disk; reads that turned out irrelevant.
+- Keep your reasoning, not your thinking: the thinking of the pruned turns leaves context too. Write down what it settled that no reply states: "chose X over Y because Z", options ruled out and why, assumptions you still rely on.
 - Cite sources inline: every pending tool result ends with \`[ref tN]\`; put the ref after the fact it backs, e.g. "ModalBackdrop has no portal (t32)".
 - One line per fact, grouped under short headings. A tool call you do not mention is gone from your working memory on purpose.
 

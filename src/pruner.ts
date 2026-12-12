@@ -12,19 +12,31 @@ export const PRUNED_RESULT_TEXT = "[pruned]";
  * - Its result keeps its place with `[pruned]` as content. Removing the result instead leaves a tool call without
  *   result, which Pi answers with a synthetic "No result provided" error in every later request.
  * - A `context_prune` call loses its `summary` argument: the summary message carries it, once.
+ * - An assistant message with a summarized tool call loses its thinking: the summary keeps the conclusions, and
+ *   stale reasoning would otherwise outlive the facts it was based on. The last assistant message keeps its
+ *   thinking: Anthropic requires it there while a tool loop runs, and Pi drops earlier thinking itself on model
+ *   switches, so providers accept the omission.
  *
  * Messages are cloned where they change; Pi's event payload is not mutated.
  */
 export function pruneMessages(messages: any[], indexer: ToolCallIndexer): any[] {
   let changed = false;
-  const out = messages.map((msg) => {
+  let lastAssistant = -1;
+  messages.forEach((msg, i) => {
+    if (msg?.role === "assistant") lastAssistant = i;
+  });
+  const out = messages.map((msg, i) => {
     if (msg?.role === "toolResult" && indexer.isSummarized(msg.toolCallId)) {
       changed = true;
       return { ...msg, content: [{ type: "text", text: PRUNED_RESULT_TEXT }], isError: false };
     }
     if (msg?.role !== "assistant" || !Array.isArray(msg.content)) return msg;
     let blockChanged = false;
-    const content = msg.content.map((block: any) => {
+    const dropThinking =
+      i !== lastAssistant && msg.content.some((block: any) => block?.type === "toolCall" && indexer.isSummarized(block.id));
+    const kept = dropThinking ? msg.content.filter((block: any) => block?.type !== "thinking") : msg.content;
+    if (kept.length !== msg.content.length) blockChanged = true;
+    const content = kept.map((block: any) => {
       if (block?.type !== "toolCall") return block;
       const summarized = indexer.isSummarized(block.id);
       const ownSummary = block.name === CONTEXT_PRUNE_TOOL_NAME && block.arguments && "summary" in block.arguments;
@@ -48,7 +60,11 @@ export function pruneMessages(messages: any[], indexer: ToolCallIndexer): any[] 
 export function annotateWithRefs(messages: any[], refs: Map<string, string>): any[] {
   if (refs.size === 0) return messages;
   let changed = false;
-  const out = messages.map((msg) => {
+  let lastAssistant = -1;
+  messages.forEach((msg, i) => {
+    if (msg?.role === "assistant") lastAssistant = i;
+  });
+  const out = messages.map((msg, i) => {
     if (msg?.role !== "toolResult" || !Array.isArray(msg.content)) return msg;
     const ref = refs.get(msg.toolCallId);
     if (!ref) return msg;

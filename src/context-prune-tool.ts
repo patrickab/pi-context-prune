@@ -38,7 +38,8 @@ export function registerContextPruneTool(
       summary: Type.String({
         description:
           "Your summary of the pending tool calls, one line per fact under short headings. Keep exact paths, values, " +
-          "commands and error text, pitfalls and their fixes, decisions with their reason and what they overturned, and " +
+          "commands and error text, pitfalls and their fixes, decisions with their reason and what they overturned, " +
+          "options you ruled out and why (your thinking of these turns is pruned too), and " +
           "what is still open. Drop what your replies already say, each step taken, file contents on disk and irrelevant " +
           "reads. Cite refs inline, e.g. (t32).",
       }),

@@ -459,6 +459,13 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  // The model sees the pruning guidance only while it can call context_prune. Another extension's
+  // before_agent_start may set the active tools first (load order), so this reads them at use time.
+  const pruneToolActive = () =>
+    currentConfig.value.enabled &&
+    currentConfig.value.pruneOn === "agentic-auto" &&
+    pi.getActiveTools().includes(CONTEXT_PRUNE_TOOL_NAME);
+
   // ── session_start: restore config + index + stats ────────────────────────────────
   pi.on("session_start", async (_event, ctx) => {
     // Load effective config (defaults -> global -> trusted project), migrating legacy v2 keys in place.
@@ -605,8 +612,12 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
+    // Refs, reminder and prompt only reach a model that can call context_prune: a host (e.g. the agent
+    // factory) may hide the tool from some roles, and they must not learn about it.
+    const canPrune = pruneToolActive();
+
     // Tag each pending result with the ref it will get when pruned, so a summary the model writes can cite it.
-    if (currentConfig.value.pruneOn === "agentic-auto") {
+    if (canPrune) {
       const pendingIds = capturePendingBatches(ctx).flatMap((batch) => batch.toolCalls.map((tc) => tc.toolCallId));
       const tagged = annotateWithRefs(messages, indexer.previewRefs(pendingIds));
       if (tagged !== messages) {
@@ -619,10 +630,7 @@ export default function (pi: ExtensionAPI) {
     // how many unpruned tool calls are sitting in context. Only active in
     // agentic-auto mode (where the LLM itself decides when to call
     // context_prune) and only when the user has the reminder enabled.
-    if (
-      currentConfig.value.pruneOn === "agentic-auto" &&
-      currentConfig.value.remindUnprunedCount
-    ) {
+    if (canPrune && currentConfig.value.remindUnprunedCount) {
       const count = countUnprunedToolCalls(messages, indexer);
       if (count > 0) {
         const annotated = annotateWithUnprunedCount(messages, count);
@@ -639,7 +647,7 @@ export default function (pi: ExtensionAPI) {
 
   // ── before_agent_start: inject system prompt for agentic-auto mode ───────────
   pi.on("before_agent_start", async (event, _ctx) => {
-    if (!currentConfig.value.enabled || currentConfig.value.pruneOn !== "agentic-auto") return undefined;
+    if (!pruneToolActive()) return undefined;
     // Append agentic-auto instructions to the system prompt
     const appended = AGENTIC_AUTO_SYSTEM_PROMPT;
     const original = event.systemPrompt ?? "";

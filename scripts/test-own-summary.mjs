@@ -40,7 +40,7 @@ const write = { type: 'toolCall', id: 'call-write', name: 'write', arguments: { 
 const read = { type: 'toolCall', id: 'call-read', name: 'read', arguments: { path: '/y.ts' } };
 const messages = [
   { role: 'user', content: [{ type: 'text', text: 'build it' }] },
-  { role: 'assistant', content: [{ type: 'text', text: 'writing' }, write, read] },
+  { role: 'assistant', content: [{ type: 'thinking', thinking: 'X over Y', thinkingSignature: 'sig' }, { type: 'text', text: 'writing' }, write, read] },
   { role: 'toolResult', toolCallId: 'call-write', toolName: 'write', content: [{ type: 'text', text: 'wrote 5000 bytes' }], isError: false },
   { role: 'toolResult', toolCallId: 'call-read', toolName: 'read', content: [{ type: 'text', text: 'B'.repeat(3000) }], isError: false },
 ];
@@ -75,12 +75,15 @@ test('a summary the model wrote prunes without a summarizer, once, and keeps ref
   assert.match(sent[0].content, /^<context-prune-summary>\n\[pruned t1–t2\]\nFacts\n- \/x\.ts written \(t1\)\n<\/context-prune-summary>$/);
 
   // After: arguments and results are stubs, and the prune call itself no longer carries the summary.
-  const pruneCall = { role: 'assistant', content: [{ type: 'toolCall', id: 'call-prune', name: 'context_prune', arguments: { summary } }] };
+  const pruneCall = { role: 'assistant', content: [{ type: 'thinking', thinking: 'done', thinkingSignature: 'sig2' }, { type: 'toolCall', id: 'call-prune', name: 'context_prune', arguments: { summary } }] };
   const later = (await handlers.context({ messages: [...messages, pruneCall] }, context(entries))).messages;
+  // The pruned turn loses its thinking; the last assistant message (the prune call's turn) would keep its own.
+  assert.deepEqual(later[1].content.map((block) => block.type), ['text', 'toolCall', 'toolCall']);
   assert.deepEqual(later[1].content.slice(1).map((block) => block.arguments), [{}, {}]);
   assert.equal(text(later[2]), '[pruned]');
   assert.equal(text(later[3]), '[pruned]');
-  assert.deepEqual(later[4].content[0].arguments, {});
+  assert.equal(later[4].content[0].type, 'thinking');
+  assert.deepEqual(later[4].content[1].arguments, {});
 
   const recovered = await tools.context_tree_query.execute('q', { toolCallIds: ['t1'] }, undefined, undefined, context(entries));
   assert.match(recovered.content[0].text, /"content": "A{100}/);
@@ -97,4 +100,20 @@ test('without a summary nothing is pruned and no summarizer runs', async () => {
   }
   assert.equal(sent.length, 0);
   assert.deepEqual(tools.context_prune.parameters.required, ['summary']);
+});
+
+test('a host that hides context_prune also hides its prompt, refs and reminder', async () => {
+  const { pi, handlers } = fakePi();
+  extension(pi);
+  await handlers.session_start({}, context([]));
+  assert.ok(pi.getActiveTools().includes('context_prune'));
+  pi.setActiveTools(pi.getActiveTools().filter((name) => name !== 'context_prune'));
+
+  assert.equal(await handlers.before_agent_start({ systemPrompt: 'base' }, context([])), undefined);
+  const result = await handlers.context({ messages }, context([]));
+  const shown = (result?.messages ?? messages).filter((message) => message.role === 'toolResult').map(text).join('\n');
+  assert.doesNotMatch(shown, /\[ref t|pruner-note/);
+
+  pi.setActiveTools([...pi.getActiveTools(), 'context_prune']);
+  assert.match((await handlers.before_agent_start({ systemPrompt: 'base' }, context([]))).systemPrompt, /Context Prune/);
 });
