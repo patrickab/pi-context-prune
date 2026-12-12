@@ -86,28 +86,20 @@ export const CONTEXT_TAG_TOOL_NAMES = ["context_checkpoint", "context_tag"] as c
 
 /** System prompt injected when agentic-auto mode is active */
 export const AGENTIC_AUTO_SYSTEM_PROMPT = `[Context Prune — Agentic Auto Mode]
-You have access to the context_prune tool. Use it to summarize and compact preceding tool-call results from context.
+context_prune replaces finished tool calls in context with a summary you write yourself, in its \`summary\` argument.
 
-Why use context_prune:
-- Pruning reduces context size, which helps you sustain longer and more complex work without running into context limits.
-- Summaries preserve the important takeaways while freeing space for new reasoning and tool use.
+When to prune:
+- At a task boundary: every pending tool call belongs to one finished task or investigation. Prune it before switching tasks.
+- Usually after about 8–12 related tool calls. Not after 2–3 (it costs prompt cache), not mid-task while you still need the raw outputs.
 
-How to decide when to prune:
-- Prune at a natural task boundary. Call context_prune when the currently pending tool calls all belong to one completed task, investigation, or tightly related subtask.
-- Keep each prune cohesive. Do not bundle unrelated work together; if you are about to switch to a different task, prune the completed batch first.
-- A good target is usually about 8–12 related tool calls.
-- Prune once that task chunk is finished and you are unlikely to need to reread every raw tool result from it again during the rest of the session.
-- Avoid pruning too early: calling context_prune after every 2–3 tool calls hurts prompt-cache efficiency.
-- Avoid waiting too long: letting more than about 12–13 tool calls pile up before pruning makes the eventual prune job larger and slower.
+What the summary holds:
+- Only what your replies to the user do not already say: they stay in context.
+- Keep: exact paths, values, commands and error text; pitfalls and what fixes them; decisions, why, and what they overturned; what is still open or unverified.
+- Drop: each step taken and failed attempts that teach nothing; file contents already written to disk; reads that turned out irrelevant.
+- Cite sources inline: every pending tool result ends with \`[ref tN]\`; put the ref after the fact it backs, e.g. "ModalBackdrop has no portal (t32)".
+- One line per fact, grouped under short headings. A tool call you do not mention is gone from your working memory on purpose.
 
-When NOT to use context_prune:
-- Do NOT call it for trivial or single tool calls.
-- Do NOT use it in the middle of an active task if you still expect to consult the full raw tool outputs repeatedly.
-
-What happens when you call context_prune:
-- All pending tool-call results are summarized into concise bullet points.
-- The original full outputs are removed from context but preserved in the session index.
-- You can retrieve the full original output at any time using the context_tree_query tool with the short refs listed in the summary.`;
+After a prune each pruned call shows as \`[pruned]\`. context_tree_query returns any original by its ref.`;
 
 // ── Config ─────────────────────────────────────────────────────────────────
 
@@ -385,6 +377,11 @@ export interface FlushOptions {
    * opening the progress overlay.
    */
   previewedBatches?: CapturedBatch[];
+  /**
+   * A summary written by the session model (`context_prune`'s `summary` argument). When set, no summarizer model
+   * runs: one summary message carries this text for all pending batches.
+   */
+  summary?: string;
   /**
    * Abort signal — when fired the in-flight summarization is cancelled and
    * `flushPending` returns `{ ok: false, reason: "aborted" }` without advancing

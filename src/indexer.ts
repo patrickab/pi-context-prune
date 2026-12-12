@@ -83,6 +83,15 @@ export class ToolCallIndexer {
   }
 
   /**
+   * The refs `allocateSummaryRefs` will hand out next for these tool calls, in order, without allocating them.
+   * Pending results are tagged with them so a summary written before the prune can cite them.
+   */
+  previewRefs(toolCallIds: string[]): Map<string, string> {
+    const { refs } = buildShortToolCallRefs(toolCallIds, this.nextShortAliasNumber);
+    return new Map(refs.map((ref) => [ref.toolCallId, ref.shortId]));
+  }
+
+  /**
    * Resolve a short alias or a full toolCallId to the canonical toolCallId.
    */
   resolveToolCallId(toolCallIdOrAlias: string): string | undefined {

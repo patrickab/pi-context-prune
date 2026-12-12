@@ -18,7 +18,7 @@ import { formatSummarizerModel, loadConfig } from "./src/config.js";
 import { captureBatch, captureUnindexedBatchesFromSession, groupBatchesByMode } from "./src/batch-capture.js";
 import { summarizeBatches } from "./src/summarizer.js";
 import { ToolCallIndexer } from "./src/indexer.js";
-import { pruneMessages } from "./src/pruner.js";
+import { annotateWithRefs, pruneMessages } from "./src/pruner.js";
 import { annotateWithUnprunedCount, countUnprunedToolCalls } from "./src/reminder.js";
 import { registerQueryTool } from "./src/query-tool.js";
 import { registerCommands, setPruneStatusWidget, pruneStatusText, pendingTurnsText } from "./src/commands.js";
@@ -77,7 +77,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   type FlushResult =
-    | { ok: true; reason: "flushed" | "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number }
+    | { ok: true; reason: "flushed" | "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number; range?: string }
     | { ok: false; reason: "empty" | "already-flushing" | "summarizer-failed" | "stale-context" | "failed" | "aborted"; error?: string };
 
   type SessionAppender = {
@@ -168,6 +168,60 @@ export default function (pi: ExtensionAPI) {
     return groupBatchesByMode(batches, currentConfig.value.batchingMode);
   };
 
+  // A summary the session model wrote itself (context_prune's `summary`): it has the whole conversation, so no
+  // summarizer model runs. One message carries it for every pending batch, headed by the range of refs it covers;
+  // the refs cited inside it were shown to the model on each pending result (annotateWithRefs).
+  const persistOwnSummary = (
+    ctx: any,
+    batches: CapturedBatch[],
+    summary: string,
+    delivery: "runtime" | "session",
+    appendEntry: (customType: string, data?: unknown) => void,
+    appendSummaryMessage: (content: string, details: unknown) => void,
+  ): FlushResult => {
+    if (!summary) return { ok: false, reason: "failed", error: "summary is empty" };
+    const refs = batches.flatMap((batch) => indexer.allocateSummaryRefs(batch));
+    const range = refs.length === 1 ? refs[0].shortId : `${refs[0].shortId}–${refs[refs.length - 1].shortId}`;
+    const summaryText = wrapSummaryForContext(`[pruned ${range}]\n${summary}`);
+    const lastBatch = batches[batches.length - 1];
+    const toolCalls = batches.flatMap((batch) => batch.toolCalls);
+    const details = {
+      toolCallRefs: refs,
+      toolNames: toolCalls.map((tc) => tc.toolName),
+      turnIndex: lastBatch.turnIndex,
+      timestamp: lastBatch.timestamp,
+      ownSummary: true,
+    };
+    if (delivery === "runtime") {
+      pi.sendMessage({ customType: CUSTOM_TYPE_SUMMARY, content: summaryText, display: false, details }, { deliverAs: "steer" });
+      indexer.registerSummaryRefs(refs);
+      for (const batch of batches) indexer.addBatch(batch, pi);
+    } else {
+      appendSummaryMessage(summaryText, details);
+      indexer.registerSummaryRefs(refs);
+      for (const batch of batches) persistBatchIndex(batch, appendEntry);
+    }
+
+    const lastTC = lastBatch.toolCalls[lastBatch.toolCalls.length - 1];
+    const rawCharCount = toolCalls.reduce((sum, tc) => sum + tc.resultText.length + JSON.stringify(tc.args ?? {}).length, 0);
+    const frontierSnapshot: PruneFrontier = {
+      lastAttemptedToolCallId: lastTC.toolCallId,
+      lastAttemptedToolName: lastTC.toolName,
+      lastAttemptedTurnIndex: lastBatch.turnIndex,
+      lastAttemptedTimestamp: lastBatch.timestamp,
+      attemptedBatchCount: batches.length,
+      attemptedToolCallCount: toolCalls.length,
+      rawCharCount,
+      summaryCharCount: summaryText.length,
+      outcome: "summarized",
+    };
+    frontier.advance(frontierSnapshot);
+    if (delivery === "runtime") frontier.persist(pi);
+    else appendEntry(CUSTOM_TYPE_FRONTIER, frontierSnapshot);
+    setPruneStatusWidget(ctx, currentConfig.value, statsAccum.getStats());
+    return { ok: true, reason: "flushed", batchCount: batches.length, toolCallCount: toolCalls.length, rawCharCount, summaryCharCount: summaryText.length, range };
+  };
+
   // Summarizes + indexes all pending batches.
   // Execution strategy (parallel vs serial) is controlled by config.batchExecution
   // (default: "parallel"). Runtime delivery is used while the agent/tool loop is
@@ -232,6 +286,8 @@ export default function (pi: ExtensionAPI) {
       const reportBatchTextProgress = (index: number, total: number, batch: CapturedBatch, receivedChars: number) => {
         options.onBatchTextProgress?.(index, total, batch, receivedChars);
       };
+
+      if (options.summary !== undefined) return persistOwnSummary(ctx, batches, options.summary.trim(), delivery, appendEntry, appendSummaryMessage);
 
       // Summarize batches according to config.batchExecution (parallel by default,
       // or serial when opted in via settings).
@@ -543,8 +599,18 @@ export default function (pi: ExtensionAPI) {
 
     if (!indexEmpty) {
       const pruned = pruneMessages(messages, indexer);
-      if (pruned.length !== messages.length) {
+      if (pruned !== messages) {
         messages = pruned;
+        changed = true;
+      }
+    }
+
+    // Tag each pending result with the ref it will get when pruned, so a summary the model writes can cite it.
+    if (currentConfig.value.pruneOn === "agentic-auto") {
+      const pendingIds = capturePendingBatches(ctx).flatMap((batch) => batch.toolCalls.map((tc) => tc.toolCallId));
+      const tagged = annotateWithRefs(messages, indexer.previewRefs(pendingIds));
+      if (tagged !== messages) {
+        messages = tagged;
         changed = true;
       }
     }

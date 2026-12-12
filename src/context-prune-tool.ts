@@ -1,39 +1,22 @@
 /**
- * Registers the context_prune tool — a tool the LLM can call in agentic-auto mode
- * to trigger summarization and pruning of pending tool-call results.
+ * Registers the context_prune tool: the model replaces its finished tool calls in context with a summary it writes
+ * itself. `summary` is required, so the tool never falls back to the summarizer model; that one serves only the
+ * automatic triggers and `/pruner now`.
  *
- * The tool is always registered (so Pi knows about it), but it is only
- * added to the active tools list when pruneOn === "agentic-auto".
- * Activation/deactivation is handled in index.ts via ctx.setActiveTools().
+ * The tool is always registered (so Pi knows about it), but it is only added to the active tools list when
+ * pruneOn === "agentic-auto". Activation/deactivation is handled in index.ts via ctx.setActiveTools().
  */
 
 import { Type } from "typebox";
-import type { AgentToolUpdateCallback, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { CapturedBatch, FlushOptions } from "./types.js";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { FlushOptions } from "./types.js";
 import { CONTEXT_PRUNE_TOOL_NAME } from "./types.js";
-import { pruneProgressText } from "./progress-text.js";
 
-/**
- * Registers the context_prune tool with Pi.
- * The tool takes no parameters — calling it flushes all pending batches.
- *
- * @param pi      Extension API for tool registration
- * @param flushPending  Shared flush function that summarizes + indexes pending batches
- */
 type FlushResult =
-  | { ok: true; reason: "flushed"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number }
-  | { ok: true; reason: "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number }
+  | { ok: true; reason: "flushed" | "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number; range?: string }
   | { ok: false; reason: string; error?: string };
 
-function sendToolProgress(
-  onUpdate: AgentToolUpdateCallback<unknown> | undefined,
-  text: string,
-): void {
-  onUpdate?.({
-    content: [{ type: "text", text }],
-    details: {},
-  });
-}
+const text = (value: string) => [{ type: "text" as const, text: value }];
 
 export function registerContextPruneTool(
   pi: ExtensionAPI,
@@ -43,83 +26,41 @@ export function registerContextPruneTool(
     name: CONTEXT_PRUNE_TOOL_NAME,
     label: "Prune Context",
     description:
-      "Summarize and prune preceding tool-call results from context to reduce context size. " +
-      "Call this after completing a batch of 8–10 related tool calls to keep context lean. " +
-      "Pruned outputs can be recovered in full using the context_tree_query tool.",
-    promptSnippet: "Summarize and prune preceding tool-call results to reduce context size",
+      "Replace the finished tool calls in context with the summary you pass. " +
+      "Call it at a task boundary, usually after 8–12 related tool calls. " +
+      "Pruned originals stay retrievable with context_tree_query by their refs.",
+    promptSnippet: "Replace finished tool calls in context with your own summary of them",
     promptGuidelines: [
-      "Use after completing a batch of 8–10 related tool calls, not after every 2–3 calls.",
-      "Pruned outputs can be recovered in full using context_tree_query with the short refs from the summary.",
-      "Do NOT use this tool for trivial or single tool calls — only when context is getting large.",
+      "Call context_prune at a task boundary with a summary that keeps only what your replies to the user do not already say.",
+      "In the summary cite each fact's source by the [ref tN] its tool result ends with.",
     ],
-    parameters: Type.Object({}),
+    parameters: Type.Object({
+      summary: Type.String({
+        description:
+          "Your summary of the pending tool calls, one line per fact under short headings. Keep exact paths, values, " +
+          "commands and error text, pitfalls and their fixes, decisions with their reason and what they overturned, and " +
+          "what is still open. Drop what your replies already say, each step taken, file contents on disk and irrelevant " +
+          "reads. Cite refs inline, e.g. (t32).",
+      }),
+    }),
 
-    async execute(_toolCallId, _params, signal, onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const summary = typeof params.summary === "string" ? params.summary.trim() : "";
+      if (!summary) {
+        return { content: text("Nothing pruned: pass your summary of the pending tool calls in `summary`."), details: { ok: false, reason: "no-summary" } };
+      }
       try {
-        sendToolProgress(onUpdate, "Context prune running… (press Esc to cancel)");
-
-        let lastProgressText = "Context prune running…";
-        const result = await flushFn(ctx, {
-          signal,
-          onBatchTextProgress: (index, total, batch, receivedChars) => {
-            const next = pruneProgressText(batch, index, total, receivedChars, "running");
-            if (next === lastProgressText) return;
-            lastProgressText = next;
-            sendToolProgress(onUpdate, next);
-          },
-        });
+        const result = await flushFn(ctx, { signal, summary });
         if (!result.ok) {
-          if (result.reason === "aborted") {
-            const cancelledText = "Context prune was cancelled (Esc pressed). No batches were summarized and the prune frontier was not advanced. You can call context_prune again when ready.";
-            sendToolProgress(onUpdate, "⊘ Context prune cancelled.");
-            return {
-              content: [{ type: "text", text: cancelledText }],
-              details: result,
-            };
-          }
-          const suffix = "error" in result && result.error ? ` (${result.error})` : "";
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Context prune did not run: ${result.reason}${suffix}.`,
-              },
-            ],
-            details: result,
-          };
+          const suffix = result.error ? ` (${result.error})` : "";
+          return { content: text(`Nothing pruned: ${result.reason}${suffix}.`), details: result };
         }
-
-        if (result.reason === "skipped-oversized") {
-          return {
-            content: [
-              {
-                type: "text",
-                text: `Context prune skipped ${result.toolCallCount} tool call${result.toolCallCount === 1 ? "" : "s"}: the summary was ${result.summaryCharCount} chars while the raw tool results were ${result.rawCharCount} chars. The original tool results were kept, and the prune frontier advanced so the next prune starts after this range.`,
-              },
-            ],
-            details: result,
-          };
-        }
-
         return {
-          content: [
-            {
-              type: "text",
-              text: `Context prune completed. Summarized ${result.toolCallCount} tool call${result.toolCallCount === 1 ? "" : "s"} from ${result.batchCount} batch${result.batchCount === 1 ? "" : "es"}. Summary size: ${result.summaryCharCount} chars vs ${result.rawCharCount} raw chars. Use context_tree_query with the short refs from the summary to retrieve full outputs if needed.`,
-            },
-          ],
+          content: text(`Pruned ${result.range} (${result.toolCallCount} tool calls). Your summary replaces them in context.`),
           details: result,
         };
       } catch (err: any) {
-        return {
-          content: [
-            {
-              type: "text",
-              text: `Context prune failed: ${err.message}`,
-            },
-          ],
-          details: { ok: false, reason: "failed", error: err.message },
-        };
+        return { content: text(`Nothing pruned: ${err.message}`), details: { ok: false, reason: "failed", error: err.message } };
       }
     },
   });
