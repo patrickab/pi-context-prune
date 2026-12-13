@@ -58,15 +58,16 @@ test('the request shows each top-level fold once, in place of its turns, without
     { title: 'Canvas architecture', from: 'q3', to: 'q4', summary: 'arch' },
   ]).folds;
   const once = applyFolds([...messages, ...foldMessages(qa)]);
-  // Two fold blocks replace q1–q4 (8 messages); the fold custom messages leave their own position.
-  assert.equal(once.length, messages.length - 8 + 2);
+  // Two fold blocks replace q1–q4 (8 messages); the fold custom messages leave their own position, and a user
+  // stand-in takes the last one's place so the request does not end with an assistant message.
+  assert.equal(once.length, messages.length - 8 + 2 + 1);
   assert.match(text(once[0]), /## Canvas brainstorm\nideas\nLedger:\n- \[L1\] use Postgres/);
   assert.match(text(once[1]), /## Canvas architecture/);
   assert.equal(text(once[2]), 'question 5');
 
   const [epoch] = planFolds(branchOf(messages, qa), [{ title: 'First iteration', from: 'q1', to: 'q5', summary: 'it', ledger: ['use SQLite instead'], supersedes: ['L1'] }]).folds;
   const twice = applyFolds([...messages, ...foldMessages([...qa, epoch])]);
-  assert.equal(twice.length, messages.length - 10 + 1);
+  assert.equal(twice.length, messages.length - 10 + 1 + 1);
   assert.match(text(twice[0]), /## First iteration/);
   assert.doesNotMatch(text(twice[0]), /Postgres/);
   assert.match(text(twice[0]), /\[L2\] use SQLite instead/);
@@ -88,4 +89,34 @@ test('a fold unfolds one level by its id', () => {
 test('a fold note appears only above the threshold', () => {
   assert.equal(annotateFoldNote(messages, 1000), messages);
   assert.match(text(annotateFoldNote(messages.slice(0, 1), 250_000)[0]), /<fold-note>Context holds about 250k tokens/);
+});
+
+test('one message per call, later ids replace earlier ones, pending folds count', () => {
+  const branch = branchOf(messages);
+  const first = planFolds(branch, [
+    { title: 'A', from: 'q1', to: 'q2', summary: 'a' },
+    { title: 'B', from: 'q3', to: 'q4', summary: 'b' },
+  ]).folds;
+  // Both folds in one message fold the request.
+  const batched = [...messages, { role: 'custom', customType: 'context-fold', content: '', display: false, details: { folds: first }, timestamp: 999 }];
+  const out = applyFolds(batched);
+  assert.equal(out.filter((m) => /<context-fold/.test(text(m))).length, 2);
+
+  // A second call before the first message landed continues ids and sees the pending folds.
+  const second = planFolds(branch, [{ title: 'C', from: 'q5', to: 'q6', summary: 'c' }], branch, first);
+  assert.equal(second.folds[0].id, 'f3');
+  assert.match(planFolds(branch, [{ title: 'X', from: 'q2', to: 'q3', summary: 's' }], branch, first).error, /cuts through/);
+
+  // Duplicate ids from old sessions: the later plan wins.
+  const redo = { ...first[1], title: 'B again' };
+  const dup = applyFolds([...foldMessages(first), ...messages.slice(4), ...foldMessages([redo])].sort((a, b) => a.timestamp - b.timestamp));
+  assert.equal(dup.filter((m) => /B again/.test(text(m))).length, 1);
+  assert.equal(dup.filter((m) => /## B$/m.test(text(m))).length, 0);
+});
+
+test('a request never ends with an assistant message after folding', () => {
+  const folds = planFolds(branchOf(messages), [{ title: 'A', from: 'q1', to: 'q2', summary: 'a' }]).folds;
+  const out = applyFolds([...messages, ...foldMessages(folds)]);
+  assert.equal(out.at(-1).role, 'user');
+  assert.equal(applyFolds(messages).at(-1).role, 'assistant');
 });

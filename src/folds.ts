@@ -64,11 +64,27 @@ export function turnNumbers(branch: any[]): Map<number, number> {
   return numbers;
 }
 
+/**
+ * Folds carried by fold-message details, oldest first. One message holds every fold of one call (`{folds: [...]}`);
+ * older sessions hold one fold per message. A later fold with the same id replaces an earlier one: sessions written
+ * while folds were steered one by one could plan the same ids twice, and the later plan is the consistent one.
+ */
+export function foldsOf(detailsList: any[]): FoldDetails[] {
+  const byId = new Map<string, FoldDetails>();
+  for (const details of detailsList) {
+    const folds = Array.isArray(details?.folds) ? details.folds : details ? [details] : [];
+    for (const fold of folds) {
+      if (typeof fold?.id !== "string") continue;
+      byId.delete(fold.id);
+      byId.set(fold.id, fold as FoldDetails);
+    }
+  }
+  return [...byId.values()];
+}
+
 /** Every fold on the branch, oldest first. */
 export function foldsOnBranch(branch: any[]): FoldDetails[] {
-  return branch
-    .filter((entry) => entry?.type === "custom_message" && entry.customType === CUSTOM_TYPE_FOLD && entry.details)
-    .map((entry) => entry.details as FoldDetails);
+  return foldsOf(branch.filter((entry) => entry?.type === "custom_message" && entry.customType === CUSTOM_TYPE_FOLD).map((entry) => entry.details));
 }
 
 /** Folds no epoch covers, ordered by their first turn. */
@@ -104,7 +120,7 @@ export const charsOf = (messages: any[]) => messages.reduce((sum, message) => su
  * compaction cut it) are skipped. Returns `messages` unchanged when there is nothing to fold.
  */
 export function applyFolds(messages: any[]): any[] {
-  const folds = messages.filter(isFold).map((message) => message.details as FoldDetails).filter(Boolean);
+  const folds = foldsOf(messages.filter(isFold).map((message) => message.details));
   if (folds.length === 0) return messages;
   const superseded = supersededIds(folds);
   const shown = topLevel(folds);
@@ -143,6 +159,11 @@ export function applyFolds(messages: any[]): any[] {
       continue;
     }
     if (!isFold(messages[i])) out.push(messages[i]);
+  }
+  // A request must not end with an assistant message (Anthropic rejects it as prefill). That happens when a fold
+  // message was the last one; keep a short user stand-in for it.
+  if (out.at(-1)?.role === "assistant" && isFold(messages.at(-1))) {
+    out.push({ role: "user", content: [{ type: "text", text: "(Context folded.)" }], timestamp: messages.at(-1).timestamp });
   }
   return out;
 }
@@ -206,16 +227,22 @@ export interface FoldRequest {
  * Checks fold requests against the branch and turns them into fold details, or returns why not. All requests of one
  * call are checked together: either all are made or none.
  */
-export function planFolds(branch: any[], requests: FoldRequest[], entries: any[] = branch): { folds: FoldDetails[] } | { error: string } {
+export function planFolds(
+  branch: any[],
+  requests: FoldRequest[],
+  entries: any[] = branch,
+  pending: FoldDetails[] = [],
+): { folds: FoldDetails[] } | { error: string } {
   const numbers = turnNumbers(branch);
   const timestamps = [...numbers.keys()];
   const total = timestamps.length;
   const lastFoldable = total - FOLD_RAW_TURNS;
-  const existing = foldsOnBranch(branch);
+  // Folds made earlier in this run whose message has not reached the session yet count as made.
+  const existing = foldsOf([...foldsOnBranch(branch), ...pending]);
   const current = topLevel(existing);
   const turnOf = (ts: number) => numbers.get(ts) ?? 0;
   const ledgerIds = new Set(existing.flatMap((fold) => fold.ledger.map((entry) => entry.id)));
-  let nextFold = Math.max(0, ...foldsOnBranch(entries).map((fold) => Number(fold.id.slice(1)) || 0)) + 1;
+  let nextFold = Math.max(0, ...foldsOf([...foldsOnBranch(entries), ...pending]).map((fold) => Number(fold.id.slice(1)) || 0)) + 1;
   let nextLedger = Math.max(0, ...[...ledgerIds].map((id) => Number(id.slice(1)) || 0)) + 1;
 
   const parse = (ref: string) => {
@@ -332,6 +359,8 @@ What a fold holds:
 Folded turns show as <context-fold> blocks. context_tree_query with a fold id unfolds it one level.`;
 
 export function registerFoldTool(pi: ExtensionAPI): void {
+  // Folds sent but not yet on the branch: a second call before the first message lands must not reuse their ids.
+  let pending: FoldDetails[] = [];
   pi.registerTool({
     name: CONTEXT_FOLD_TOOL_NAME,
     label: "Fold Context",
@@ -355,16 +384,22 @@ export function registerFoldTool(pi: ExtensionAPI): void {
 
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const branch = ctx.sessionManager.getBranch();
-      const plan = planFolds(branch, params.folds ?? [], ctx.sessionManager.getEntries?.() ?? branch);
+      const entries = ctx.sessionManager.getEntries?.() ?? branch;
+      const landed = new Set(foldsOnBranch(entries).map((fold) => fold.id));
+      pending = pending.filter((fold) => !landed.has(fold.id));
+      const plan = planFolds(branch, params.folds ?? [], entries, pending);
       if ("error" in plan) {
         return { content: [{ type: "text", text: `Nothing folded: ${plan.error}.` }], details: { ok: false, error: plan.error } };
       }
       for (const fold of plan.folds) {
-        const before = coveredMessages(branch, fold);
-        fold.beforeChars = charsOf(before);
+        fold.beforeChars = charsOf(coveredMessages(branch, fold));
         fold.afterChars = foldText(fold, new Set()).length;
-        pi.sendMessage({ customType: CUSTOM_TYPE_FOLD, content: `[folded ${fold.id}] ${fold.title}`, display: false, details: fold }, { deliverAs: "steer" });
       }
+      pending.push(...plan.folds);
+      // One message for the whole call: Pi delivers one steer per LLM call, so a message per fold would land over
+      // several calls, each one a new request prefix and a cache rebuild.
+      const ids = plan.folds.map((fold) => fold.id).join(", ");
+      pi.sendMessage({ customType: CUSTOM_TYPE_FOLD, content: `[folded ${ids}]`, display: false, details: { folds: plan.folds } }, { deliverAs: "steer" });
       const listed = plan.folds.map((fold) => `${fold.id} ${fold.kind} q${fold.fromTurn}–q${fold.toTurn} "${fold.title}"`).join("; ");
       return { content: [{ type: "text", text: `Folded ${listed}.` }], details: { ok: true, folds: plan.folds } };
     },
