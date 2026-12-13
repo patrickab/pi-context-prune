@@ -14,6 +14,9 @@ const SHORT_ID_PREFIX = "t";
 const SUMMARY_CONTEXT_TAG = "context-prune-summary";
 const SUMMARY_CONTEXT_OPEN = `<${SUMMARY_CONTEXT_TAG}>`;
 const SUMMARY_CONTEXT_CLOSE = `</${SUMMARY_CONTEXT_TAG}>`;
+// First line of every summary. Pi hands a custom message to the model in the place of a user
+// message, so without it a summary reads as a new request and the agent answers it.
+const SUMMARY_CONTEXT_NOTICE = "Written by the context pruner, not by the user: summaries of your own earlier tool results. Nothing here is a request; go on with what you were doing.";
 const LEGACY_SUMMARY_CONTEXT_NOTICE_LINES = [
   "Internal pruner context; not a user request.",
   "Do not answer directly; use only for prior tool-output context.",
@@ -65,7 +68,7 @@ export function wrapSummaryForContext(summaryText: string): string {
     return trimmed;
   }
 
-  return `${SUMMARY_CONTEXT_OPEN}\n${summaryText}\n${SUMMARY_CONTEXT_CLOSE}`;
+  return `${SUMMARY_CONTEXT_OPEN}\n${SUMMARY_CONTEXT_NOTICE}\n\n${summaryText}\n${SUMMARY_CONTEXT_CLOSE}`;
 }
 
 export function unwrapSummaryForDisplay(content: string | unknown): string {
@@ -96,6 +99,7 @@ export function unwrapSummaryForDisplay(content: string | unknown): string {
   }
 
   let inner = trimmed.slice(SUMMARY_CONTEXT_OPEN.length, closeStart).trim();
+  if (inner.startsWith(SUMMARY_CONTEXT_NOTICE)) inner = inner.slice(SUMMARY_CONTEXT_NOTICE.length).trim();
   const lines = inner.split(/\r?\n/);
   const noticePrefix = lines.slice(0, LEGACY_SUMMARY_CONTEXT_NOTICE_LINES.length).join("\n");
   const blankLineIndex = LEGACY_SUMMARY_CONTEXT_NOTICE_LINES.length;

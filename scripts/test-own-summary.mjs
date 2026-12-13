@@ -72,7 +72,7 @@ test('a summary the model wrote prunes without a summarizer, once, and keeps ref
   assert.equal(answer.content[0].text, 'Pruned t1–t2 (2 tool calls). Your summary replaces them in context.');
 
   assert.equal(sent.length, 1);
-  assert.match(sent[0].content, /^<context-prune-summary>\n\[pruned t1–t2\]\nFacts\n- \/x\.ts written \(t1\)\n<\/context-prune-summary>$/);
+  assert.match(sent[0].content, /^<context-prune-summary>\nWritten by the context pruner, not by the user[^\n]*\n\n\[pruned t1–t2\]\nFacts\n- \/x\.ts written \(t1\)\n<\/context-prune-summary>$/);
 
   // After: arguments and results are stubs, and the prune call itself no longer carries the summary.
   const pruneCall = { role: 'assistant', content: [{ type: 'thinking', thinking: 'done', thinkingSignature: 'sig2' }, { type: 'toolCall', id: 'call-prune', name: 'context_prune', arguments: { summary } }] };

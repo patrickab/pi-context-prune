@@ -308,6 +308,7 @@ export default function (pi: ExtensionAPI) {
       let totalSummaryCharCount = 0;
       let totalToolCallCount = 0;
       const oversizedBatches: CapturedBatch[] = [];
+      const outgoing: { batch: CapturedBatch; refs: ReturnType<typeof indexer.allocateSummaryRefs>; text: string }[] = [];
       let firstFailureIndex = -1;
 
       for (let i = 0; i < batches.length; i++) {
@@ -335,12 +336,8 @@ export default function (pi: ExtensionAPI) {
             // `display: false` keeps the summary in future LLM context and session
             // history without printing the full markdown block into Pi's main window.
             if (delivery === "runtime") {
-              pi.sendMessage(
-                { customType: CUSTOM_TYPE_SUMMARY, content: summaryText, display: false, details: batchDetails },
-                { deliverAs: "steer" }
-              );
-              indexer.registerSummaryRefs(summaryRefs);
-              indexer.addBatch(batch, pi);
+              // Sent after the loop, as one message for the whole prune (see below).
+              outgoing.push({ batch, refs: summaryRefs, text: result.summaryText });
             } else {
               appendSummaryMessage(summaryText, batchDetails);
               indexer.registerSummaryRefs(summaryRefs);
@@ -360,6 +357,32 @@ export default function (pi: ExtensionAPI) {
         }
 
         processedBatches.push(batch);
+      }
+
+      // One message per prune. Pi delivers one steering message per assistant turn: a message
+      // per batch left the later ones queued, and each then started a model call of its own
+      // after the agent had already answered.
+      if (outgoing.length > 0) {
+        const refs = outgoing.flatMap((sent) => sent.refs);
+        const last = outgoing[outgoing.length - 1].batch;
+        const content = wrapSummaryForContext(outgoing.map((sent) => sent.text.trim()).join("\n\n") + formatSummaryToolCallRefs(refs));
+        const details = {
+          toolCallRefs: refs,
+          toolNames: outgoing.flatMap((sent) => sent.batch.toolCalls.map((tc) => tc.toolName)),
+          turnIndex: last.turnIndex,
+          timestamp: last.timestamp,
+        };
+        try {
+          pi.sendMessage({ customType: CUSTOM_TYPE_SUMMARY, content, display: false, details }, { deliverAs: "steer" });
+          for (const sent of outgoing) {
+            indexer.registerSummaryRefs(sent.refs);
+            indexer.addBatch(sent.batch, pi);
+          }
+        } catch (err) {
+          if (!isStaleContextError(err)) throw err;
+          restoreBatches(processedBatches);
+          processedBatches.length = 0;
+        }
       }
 
       // Restore unprocessed batches (those at and after the first failure)
