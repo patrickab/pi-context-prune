@@ -20,7 +20,7 @@ import { summarizeBatches } from "./src/summarizer.js";
 import { ToolCallIndexer } from "./src/indexer.js";
 import { annotateWithRefs, pruneMessages } from "./src/pruner.js";
 import { annotateWithUnprunedCount, countUnprunedToolCalls } from "./src/reminder.js";
-import { CONTEXT_FOLD_TOOL_NAME, FOLD_SYSTEM_PROMPT, annotateFoldNote, applyFolds, registerFoldTool, stripFoldArguments, tagTurns, turnNumbers } from "./src/folds.js";
+import { CONTEXT_FOLD_TOOL_NAME, FOLD_SYSTEM_PROMPT, annotateFoldNote, applyFolds, foldsWaiting, registerFoldTool, stripFoldArguments, tagTurns, turnNumbers } from "./src/folds.js";
 import { registerQueryTool } from "./src/query-tool.js";
 import { registerCommands, setPruneStatusWidget, pruneStatusText, pendingTurnsText } from "./src/commands.js";
 import { formatSummaryToolCallRefs, makeSummaryDetails, wrapSummaryForContext } from "./src/summary-refs.js";
@@ -606,6 +606,7 @@ export default function (pi: ExtensionAPI) {
     const indexEmpty = indexer.getIndex().size === 0;
     let messages = event.messages;
     let changed = false;
+    const waiting = foldsWaiting(messages);
 
     // Folded topics first: their turns, pruned summaries included, leave the request as one block each.
     const folded = stripFoldArguments(applyFolds(messages));
@@ -614,7 +615,8 @@ export default function (pi: ExtensionAPI) {
       changed = true;
     }
     if (foldToolActive()) {
-      const tagged = annotateFoldNote(tagTurns(messages, turnNumbers(ctx.sessionManager.getBranch())), ctx.getContextUsage?.()?.tokens);
+      // No fold note while folds wait for the next user message: the token count drops only then.
+      const tagged = annotateFoldNote(tagTurns(messages, turnNumbers(ctx.sessionManager.getBranch())), waiting ? null : ctx.getContextUsage?.()?.tokens);
       if (tagged !== messages) {
         messages = tagged;
         changed = true;

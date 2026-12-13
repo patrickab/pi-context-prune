@@ -114,14 +114,31 @@ const textOf = (message: any): string => {
 
 export const charsOf = (messages: any[]) => messages.reduce((sum, message) => sum + textOf(message).length, 0);
 
+const lastUserIndex = (messages: any[]) => {
+  for (let i = messages.length - 1; i >= 0; i--) if (isUser(messages[i])) return i;
+  return -1;
+};
+
+/** True when a fold was written after the latest user message, so it applies only with the next one. */
+export const foldsWaiting = (messages: any[]) => {
+  const lastUser = lastUserIndex(messages);
+  return messages.some((message, i) => isFold(message) && i > lastUser);
+};
+
 /**
  * Rewrites the request: each top-level fold's turns become one user message with its text, and the fold messages
  * themselves leave their own position. Folds whose first or last user message is not in the request (an older
  * compaction cut it) are skipped. Returns `messages` unchanged when there is nothing to fold.
  */
 export function applyFolds(messages: any[]): any[] {
-  const folds = foldsOf(messages.filter(isFold).map((message) => message.details));
-  if (folds.length === 0) return messages;
+  // Folds written after the latest user message wait for the next one: applying them mid-turn would change the
+  // request prefix on every fold call, each a cache rebuild. All of a turn's folds land together with the next prompt.
+  const lastUser = lastUserIndex(messages);
+  const folds = foldsOf(messages.filter((message, i) => isFold(message) && i < lastUser).map((message) => message.details));
+  if (folds.length === 0) {
+    if (!messages.some(isFold)) return messages;
+    return withoutTrailingAssistant(messages.filter((message) => !isFold(message)), messages);
+  }
   const superseded = supersededIds(folds);
   const shown = topLevel(folds);
 
@@ -160,8 +177,14 @@ export function applyFolds(messages: any[]): any[] {
     }
     if (!isFold(messages[i])) out.push(messages[i]);
   }
-  // A request must not end with an assistant message (Anthropic rejects it as prefill). That happens when a fold
-  // message was the last one; keep a short user stand-in for it.
+  return withoutTrailingAssistant(out, messages);
+}
+
+/**
+ * A request must not end with an assistant message (Anthropic rejects it as prefill). That happens when a fold
+ * message was the last one; keep a short user stand-in for it.
+ */
+function withoutTrailingAssistant(out: any[], messages: any[]): any[] {
   if (out.at(-1)?.role === "assistant" && isFold(messages.at(-1))) {
     out.push({ role: "user", content: [{ type: "text", text: "(Context folded.)" }], timestamp: messages.at(-1).timestamp });
   }
@@ -347,6 +370,7 @@ context_fold replaces finished topics of this conversation with summaries you wr
 
 When to fold:
 - When a <fold-note> says the context is above the threshold, or when the user asks. Not on your own otherwise: each fold costs a prompt-cache rebuild from its first turn.
+- Folds apply with the user's next message, all of a turn's folds together: the context stays unchanged until then, so do not fold again or check whether it worked.
 - Fold everything finished before the last ${FOLD_RAW_TURNS} turns in one call, one fold per topic. A topic is a broad task, e.g. "Deciding frameworks and database", not a single question.
 - A fold that covers earlier folds whole becomes an epoch: it nests them, e.g. "First iteration canvas feature". Epochs are never folded again.
 
@@ -401,7 +425,10 @@ export function registerFoldTool(pi: ExtensionAPI): void {
       const ids = plan.folds.map((fold) => fold.id).join(", ");
       pi.sendMessage({ customType: CUSTOM_TYPE_FOLD, content: `[folded ${ids}]`, display: false, details: { folds: plan.folds } }, { deliverAs: "steer" });
       const listed = plan.folds.map((fold) => `${fold.id} ${fold.kind} q${fold.fromTurn}–q${fold.toTurn} "${fold.title}"`).join("; ");
-      return { content: [{ type: "text", text: `Folded ${listed}.` }], details: { ok: true, folds: plan.folds } };
+      return {
+        content: [{ type: "text", text: `Folded ${listed}. The folds apply with the user's next message, together with any others from this turn; the context stays as it is until then.` }],
+        details: { ok: true, folds: plan.folds },
+      };
     },
   });
 }
