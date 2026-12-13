@@ -1,53 +1,29 @@
 /**
  * Unpruned tool-call count reminder.
  *
- * Used only in `agentic-auto` mode. Before each LLM call, computes how many
- * tool-call results in the current message list have NOT yet been summarized
- * (i.e. assistant `toolCall` blocks whose `toolCallId` is not in the indexer)
- * and appends a tiny `<pruner-note>` line to the last `ToolResultMessage`'s
- * content. The note nudges the model to call the `context_prune` tool at a
- * sensible cadence.
+ * Used only in `agentic-auto` mode. Appends a tiny `<pruner-note>` line to a
+ * few `ToolResultMessage`s, telling the model how many tool-call results have
+ * not been summarized yet, so it calls `context_prune` at a sensible cadence.
  *
- * Why annotate the last toolResult instead of injecting a new message:
- *   - Preserves user/assistant/toolResult role alternation. A synthetic
- *     appended message would break the alternation mid-loop and some
- *     providers reject it.
- *   - Keeps prompt-cache prefix hits — only the very last message's text
- *     changes per turn. The static prefix (system prompt, tools, earlier
- *     turns) stays cache-hot.
- *   - The model naturally reads the most recent tool result before its next
- *     decision, so the note is seen at exactly the right moment.
+ * A note stays where it was placed. Nothing is stored: each request works out
+ * the same positions and the same texts from the message list, so a message
+ * that carried a note in one request carries the identical note in every later
+ * one. A note that moved with the newest tool result would change a message the
+ * provider has cached, and the prompt cache would miss from that message on in
+ * every turn.
  *
- * The annotator only fires when the last message is a `ToolResultMessage`.
- * At loop boundaries (last message is a user message or a final assistant
- * text response) the reminder is irrelevant and skipped.
+ * Notes are rare: the first once REMINDER_FIRST unpruned calls have piled up,
+ * then one every REMINDER_STEP further calls. A prune removes the tool results
+ * and their notes with them.
+ *
+ * Why a tool result and not a message of its own: a synthetic message would
+ * break the user/assistant/toolResult alternation, which some providers reject.
  */
 
 import type { ToolCallIndexer } from "./indexer.js";
 
 const PRUNER_NOTE_OPEN = "<pruner-note>";
 const PRUNER_NOTE_CLOSE = "</pruner-note>";
-
-/**
- * Counts tool-call results currently in `messages` that have NOT yet been
- * summarized. A tool call is considered "unpruned" when its `toolCallId`
- * appears as an `AssistantMessage` `toolCall` content block but is absent
- * from the indexer.
- */
-export function countUnprunedToolCalls(messages: any[], indexer: ToolCallIndexer): number {
-  let count = 0;
-  for (const msg of messages) {
-    if (msg?.role !== "assistant") continue;
-    if (!Array.isArray(msg.content)) continue;
-    for (const block of msg.content) {
-      if (block?.type !== "toolCall") continue;
-      const id = block.toolCallId ?? block.id;
-      if (!id) continue;
-      if (!indexer.isSummarized(id)) count++;
-    }
-  }
-  return count;
-}
 
 /**
  * Builds the human-readable reminder line. Wrapped in a tag-like sentinel so
@@ -57,31 +33,45 @@ function buildReminderText(count: number): string {
   return `${PRUNER_NOTE_OPEN}${count} unpruned tool call result(s) currently in context. At the end of a task, call context_prune with your summary of them.${PRUNER_NOTE_CLOSE}`;
 }
 
+/** Unpruned calls before the first note, and between one note and the next. */
+export const REMINDER_FIRST = 10;
+export const REMINDER_STEP = 5;
+
+function unprunedCallsOf(message: any, indexer: ToolCallIndexer): number {
+  if (message?.role !== "assistant" || !Array.isArray(message.content)) return 0;
+  let count = 0;
+  for (const block of message.content) {
+    if (block?.type !== "toolCall") continue;
+    const id = block.toolCallId ?? block.id;
+    if (id && !indexer.isSummarized(id)) count++;
+  }
+  return count;
+}
+
 /**
- * Returns a shallow-cloned message list with a `<pruner-note>` text block
- * appended to the last `ToolResultMessage` content. If `count <= 0` or the
- * last message is not a `ToolResultMessage`, returns `messages` unchanged.
+ * Returns the message list with a `<pruner-note>` appended to the tool results
+ * that carry one, or `messages` itself when none does.
  *
- * The clone is intentionally shallow except for the mutated message and its
- * `content` array, both of which are cloned so we do not mutate Pi's deep-
- * copied event payload in surprising ways.
+ * A note goes on the last tool result of a turn's results, once the unpruned
+ * calls up to there reach the next mark (REMINDER_FIRST, then REMINDER_STEP
+ * after the last note). The decision for a message depends only on the
+ * messages before it, so appending messages never changes an earlier one.
+ * Annotated messages and their `content` arrays are clones: Pi's event payload
+ * is not mutated.
  */
-export function annotateWithUnprunedCount(messages: any[], count: number): any[] {
-  if (count <= 0) return messages;
-  if (messages.length === 0) return messages;
-
-  const lastIndex = messages.length - 1;
-  const last = messages[lastIndex];
-  if (!last || last.role !== "toolResult") return messages;
-  if (!Array.isArray(last.content)) return messages;
-
-  const reminder = { type: "text", text: buildReminderText(count) };
-  const clonedLast = {
-    ...last,
-    content: [...last.content, reminder],
-  };
-
-  const out = messages.slice();
-  out[lastIndex] = clonedLast;
-  return out;
+export function annotateWithUnprunedCount(messages: any[], indexer: ToolCallIndexer): any[] {
+  let count = 0;
+  let nextMark = REMINDER_FIRST;
+  let out: any[] | null = null;
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    count += unprunedCallsOf(message, indexer);
+    if (message?.role !== "toolResult" || !Array.isArray(message.content)) continue;
+    if (messages[index + 1]?.role === "toolResult") continue;
+    if (count < nextMark) continue;
+    out ??= messages.slice();
+    out[index] = { ...message, content: [...message.content, { type: "text", text: buildReminderText(count) }] };
+    nextMark = count + REMINDER_STEP;
+  }
+  return out ?? messages;
 }

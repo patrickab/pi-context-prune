@@ -19,7 +19,7 @@ import { captureBatch, captureUnindexedBatchesFromSession, groupBatchesByMode } 
 import { summarizeBatches } from "./src/summarizer.js";
 import { ToolCallIndexer } from "./src/indexer.js";
 import { annotateWithRefs, pruneMessages } from "./src/pruner.js";
-import { annotateWithUnprunedCount, countUnprunedToolCalls } from "./src/reminder.js";
+import { annotateWithUnprunedCount } from "./src/reminder.js";
 import { CONTEXT_FOLD_TOOL_NAME, FOLD_SYSTEM_PROMPT, annotateFoldNote, applyFolds, foldsWaiting, registerFoldTool, stripFoldArguments, tagTurns, turnNumbers } from "./src/folds.js";
 import { registerQueryTool } from "./src/query-tool.js";
 import { registerCommands, setPruneStatusWidget, pruneStatusText, pendingTurnsText } from "./src/commands.js";
@@ -645,18 +645,16 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    // Append a small `<pruner-note>` to the last toolResult telling the model
-    // how many unpruned tool calls are sitting in context. Only active in
+    // Append a small `<pruner-note>` to a few tool results, at positions that
+    // never move (see src/reminder.ts), telling the model how many unpruned
+    // tool calls are sitting in context. Only active in
     // agentic-auto mode (where the LLM itself decides when to call
     // context_prune) and only when the user has the reminder enabled.
     if (canPrune && currentConfig.value.remindUnprunedCount) {
-      const count = countUnprunedToolCalls(messages, indexer);
-      if (count > 0) {
-        const annotated = annotateWithUnprunedCount(messages, count);
-        if (annotated !== messages) {
-          messages = annotated;
-          changed = true;
-        }
+      const annotated = annotateWithUnprunedCount(messages, indexer);
+      if (annotated !== messages) {
+        messages = annotated;
+        changed = true;
       }
     }
 
