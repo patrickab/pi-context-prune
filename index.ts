@@ -20,6 +20,7 @@ import { summarizeBatches } from "./src/summarizer.js";
 import { ToolCallIndexer } from "./src/indexer.js";
 import { annotateWithRefs, pruneMessages } from "./src/pruner.js";
 import { annotateWithUnprunedCount, countUnprunedToolCalls } from "./src/reminder.js";
+import { CONTEXT_FOLD_TOOL_NAME, FOLD_SYSTEM_PROMPT, annotateFoldNote, applyFolds, registerFoldTool, stripFoldArguments, tagTurns, turnNumbers } from "./src/folds.js";
 import { registerQueryTool } from "./src/query-tool.js";
 import { registerCommands, setPruneStatusWidget, pruneStatusText, pendingTurnsText } from "./src/commands.js";
 import { formatSummaryToolCallRefs, makeSummaryDetails, wrapSummaryForContext } from "./src/summary-refs.js";
@@ -448,15 +449,11 @@ export default function (pi: ExtensionAPI) {
   const syncToolActivation = () => {
     const shouldActivate = currentConfig.value.enabled && currentConfig.value.pruneOn === "agentic-auto";
     const activeTools = pi.getActiveTools();
-    if (shouldActivate) {
-      if (!activeTools.includes(CONTEXT_PRUNE_TOOL_NAME)) {
-        pi.setActiveTools([...activeTools, CONTEXT_PRUNE_TOOL_NAME]);
-      }
-    } else {
-      if (activeTools.includes(CONTEXT_PRUNE_TOOL_NAME)) {
-        pi.setActiveTools(activeTools.filter((t: string) => t !== CONTEXT_PRUNE_TOOL_NAME));
-      }
-    }
+    const own = [CONTEXT_PRUNE_TOOL_NAME, CONTEXT_FOLD_TOOL_NAME];
+    const next = shouldActivate
+      ? [...activeTools, ...own.filter((t) => !activeTools.includes(t))]
+      : activeTools.filter((t: string) => !own.includes(t));
+    if (next.length !== activeTools.length) pi.setActiveTools(next);
   };
 
   // The model sees the pruning guidance only while it can call context_prune. Another extension's
@@ -465,6 +462,12 @@ export default function (pi: ExtensionAPI) {
     currentConfig.value.enabled &&
     currentConfig.value.pruneOn === "agentic-auto" &&
     pi.getActiveTools().includes(CONTEXT_PRUNE_TOOL_NAME);
+
+  // Folding is offered on the same terms, by its own tool: a host may give one without the other.
+  const foldToolActive = () =>
+    currentConfig.value.enabled &&
+    currentConfig.value.pruneOn === "agentic-auto" &&
+    pi.getActiveTools().includes(CONTEXT_FOLD_TOOL_NAME);
 
   // ── session_start: restore config + index + stats ────────────────────────────────
   pi.on("session_start", async (_event, ctx) => {
@@ -604,6 +607,20 @@ export default function (pi: ExtensionAPI) {
     let messages = event.messages;
     let changed = false;
 
+    // Folded topics first: their turns, pruned summaries included, leave the request as one block each.
+    const folded = stripFoldArguments(applyFolds(messages));
+    if (folded !== messages) {
+      messages = folded;
+      changed = true;
+    }
+    if (foldToolActive()) {
+      const tagged = annotateFoldNote(tagTurns(messages, turnNumbers(ctx.sessionManager.getBranch())), ctx.getContextUsage?.()?.tokens);
+      if (tagged !== messages) {
+        messages = tagged;
+        changed = true;
+      }
+    }
+
     if (!indexEmpty) {
       const pruned = pruneMessages(messages, indexer);
       if (pruned !== messages) {
@@ -647,16 +664,23 @@ export default function (pi: ExtensionAPI) {
 
   // ── before_agent_start: inject system prompt for agentic-auto mode ───────────
   pi.on("before_agent_start", async (event, _ctx) => {
-    if (!pruneToolActive()) return undefined;
-    // Append agentic-auto instructions to the system prompt
-    const appended = AGENTIC_AUTO_SYSTEM_PROMPT;
-    const original = event.systemPrompt ?? "";
-    const newPrompt = original + "\n\n" + appended;
-    return { systemPrompt: newPrompt };
+    const parts = [pruneToolActive() ? AGENTIC_AUTO_SYSTEM_PROMPT : "", foldToolActive() ? FOLD_SYSTEM_PROMPT : ""].filter(Boolean);
+    if (parts.length === 0) return undefined;
+    return { systemPrompt: [event.systemPrompt ?? "", ...parts].join("\n\n") };
+  });
+
+  // ── session_before_compact: folding replaces Pi's compaction ───────────────
+  // Threshold and manual compaction are cancelled while the model can fold. Overflow recovery is left to Pi: a
+  // cancelled overflow compaction fails the turn instead of retrying it.
+  pi.on("session_before_compact", async (event, ctx) => {
+    if (!foldToolActive() || event.reason === "overflow") return undefined;
+    safeNotify(ctx, "pruner: compaction replaced by context_fold; ask the agent to fold finished topics", "info");
+    return { cancel: true };
   });
 
   // ── Register context_tree_query tool ──────────────────────────────────────
   registerQueryTool(pi, indexer);
+  registerFoldTool(pi);
 
   // ── Register context_prune tool (always registered, activated only in agentic-auto mode) ──
   registerContextPruneTool(pi, (ctx, options) => flushPending(ctx, { delivery: "runtime", ...options }));

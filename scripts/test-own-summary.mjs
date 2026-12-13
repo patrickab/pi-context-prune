@@ -102,12 +102,12 @@ test('without a summary nothing is pruned and no summarizer runs', async () => {
   assert.deepEqual(tools.context_prune.parameters.required, ['summary']);
 });
 
-test('a host that hides context_prune also hides its prompt, refs and reminder', async () => {
+test('a host that hides the pruning tools also hides their prompt, refs and reminder', async () => {
   const { pi, handlers } = fakePi();
   extension(pi);
   await handlers.session_start({}, context([]));
   assert.ok(pi.getActiveTools().includes('context_prune'));
-  pi.setActiveTools(pi.getActiveTools().filter((name) => name !== 'context_prune'));
+  pi.setActiveTools(pi.getActiveTools().filter((name) => name !== 'context_prune' && name !== 'context_fold'));
 
   assert.equal(await handlers.before_agent_start({ systemPrompt: 'base' }, context([])), undefined);
   const result = await handlers.context({ messages }, context([]));
