@@ -11,6 +11,8 @@ export class ToolCallIndexer {
   private index = new Map<string, ToolCallRecord>();
   private aliasToToolCallId = new Map<string, string>();
   private nextShortAliasNumber = 1;
+  // Refs of results context_prune was told to keep: they stay pending and keep their ref until a later prune.
+  private keptRefs = new Map<string, string>();
 
   /**
    * Rebuilds the in-memory index from session history by scanning all
@@ -20,6 +22,7 @@ export class ToolCallIndexer {
     this.index.clear();
     this.aliasToToolCallId.clear();
     this.nextShortAliasNumber = 1;
+    this.keptRefs.clear();
 
     const branch = ctx.sessionManager.getBranch();
     for (const entry of branch) {
@@ -36,8 +39,37 @@ export class ToolCallIndexer {
       if (entry.type === "custom_message" && (entry as any).customType === CUSTOM_TYPE_SUMMARY) {
         const refs = normalizeSummaryToolCallRefs((entry as any).details);
         this.registerSummaryRefs(refs);
+        const kept = (entry as any).details?.keptRefs;
+        if (Array.isArray(kept)) this.registerKeptRefs(kept);
       }
     }
+  }
+
+  /** Reserve refs for kept results so they show the same ref until they are pruned. */
+  registerKeptRefs(refs: SummaryToolCallRef[]): void {
+    for (const ref of refs) {
+      if (!ref?.shortId || !ref?.toolCallId) continue;
+      this.keptRefs.set(ref.toolCallId, ref.shortId);
+      const match = /^t(\d+)$/.exec(ref.shortId);
+      if (match) this.nextShortAliasNumber = Math.max(this.nextShortAliasNumber, Number(match[1]) + 1);
+    }
+  }
+
+  /** True for a result that context_prune was told to keep and that is not pruned yet. */
+  isKept(toolCallId: string): boolean {
+    return this.keptRefs.has(toolCallId) && !this.index.has(toolCallId);
+  }
+
+  // Kept results reuse their reserved ref; all others get the next sequential refs.
+  private assignRefs(toolCallIds: string[]): { refs: SummaryToolCallRef[]; nextIndex: number } {
+    let next = this.nextShortAliasNumber;
+    const refs = toolCallIds.map((toolCallId) => {
+      const reserved = this.keptRefs.get(toolCallId);
+      if (reserved) return { shortId: reserved, toolCallId };
+      const { refs: [ref] } = buildShortToolCallRefs([toolCallId], next++);
+      return ref;
+    });
+    return { refs, nextIndex: next };
   }
 
   /**
@@ -77,8 +109,9 @@ export class ToolCallIndexer {
    */
   allocateSummaryRefs(batch: CapturedBatch): SummaryToolCallRef[] {
     const toolCallIds = batch.toolCalls.map((tc) => tc.toolCallId);
-    const { refs, nextIndex } = buildShortToolCallRefs(toolCallIds, this.nextShortAliasNumber);
+    const { refs, nextIndex } = this.assignRefs(toolCallIds);
     this.nextShortAliasNumber = nextIndex;
+    for (const id of toolCallIds) this.keptRefs.delete(id);
     return refs;
   }
 
@@ -87,7 +120,7 @@ export class ToolCallIndexer {
    * Pending results are tagged with them so a summary written before the prune can cite them.
    */
   previewRefs(toolCallIds: string[]): Map<string, string> {
-    const { refs } = buildShortToolCallRefs(toolCallIds, this.nextShortAliasNumber);
+    const { refs } = this.assignRefs(toolCallIds);
     return new Map(refs.map((ref) => [ref.toolCallId, ref.shortId]));
   }
 

@@ -78,7 +78,7 @@ export default function (pi: ExtensionAPI) {
   };
 
   type FlushResult =
-    | { ok: true; reason: "flushed" | "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number; range?: string }
+    | { ok: true; reason: "flushed" | "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number; range?: string; keptRange?: string }
     | { ok: false; reason: "empty" | "already-flushing" | "summarizer-failed" | "stale-context" | "failed" | "aborted"; error?: string };
 
   type SessionAppender = {
@@ -169,6 +169,19 @@ export default function (pi: ExtensionAPI) {
     return groupBatchesByMode(batches, currentConfig.value.batchingMode);
   };
 
+  // "t1–t3, t5": consecutive refs collapse into ranges.
+  const formatRefRange = (shortIds: string[]): string => {
+    const parts: string[] = [];
+    let start = 0;
+    const num = (ref: string) => Number(/^t(\d+)$/.exec(ref)?.[1] ?? NaN);
+    for (let i = 1; i <= shortIds.length; i++) {
+      if (i < shortIds.length && num(shortIds[i]) === num(shortIds[i - 1]) + 1) continue;
+      parts.push(i - 1 === start ? shortIds[start] : `${shortIds[start]}–${shortIds[i - 1]}`);
+      start = i;
+    }
+    return parts.join(", ");
+  };
+
   // A summary the session model wrote itself (context_prune's `summary`): it has the whole conversation, so no
   // summarizer model runs. One message carries it for every pending batch, headed by the range of refs it covers;
   // the refs cited inside it were shown to the model on each pending result (annotateWithRefs).
@@ -179,10 +192,33 @@ export default function (pi: ExtensionAPI) {
     delivery: "runtime" | "session",
     appendEntry: (customType: string, data?: unknown) => void,
     appendSummaryMessage: (content: string, details: unknown) => void,
+    keep: string[] = [],
   ): FlushResult => {
     if (!summary) return { ok: false, reason: "failed", error: "summary is empty" };
+
+    // `keep` names pending results by the refs shown on them; those stay raw and pending.
+    const pendingCalls = batches.flatMap((batch) => batch.toolCalls.map((tc) => ({ tc, batch })));
+    const preview = indexer.previewRefs(pendingCalls.map(({ tc }) => tc.toolCallId));
+    const idByRef = new Map([...preview].map(([id, ref]) => [ref, id]));
+    const unknown = keep.filter((ref) => !idByRef.has(ref));
+    if (unknown.length > 0) {
+      restoreBatches(batches);
+      return { ok: false, reason: "failed", error: `keep names refs that are not pending: ${unknown.join(", ")}. Pending: ${[...idByRef.keys()].join(", ")}` };
+    }
+    const keptIds = new Set(keep.map((ref) => idByRef.get(ref)!));
+    if (keptIds.size === pendingCalls.length) return restoreBatches(batches), { ok: false, reason: "empty", error: "every pending result is in keep" };
+    const keptRefs = [...keptIds].map((toolCallId) => ({ shortId: preview.get(toolCallId)!, toolCallId }));
+    indexer.registerKeptRefs(keptRefs);
+    const keptBatches = batches
+      .map((batch) => ({ ...batch, toolCalls: batch.toolCalls.filter((tc) => keptIds.has(tc.toolCallId)) }))
+      .filter((batch) => batch.toolCalls.length > 0);
+    restoreBatches(keptBatches);
+    batches = batches
+      .map((batch) => ({ ...batch, toolCalls: batch.toolCalls.filter((tc) => !keptIds.has(tc.toolCallId)) }))
+      .filter((batch) => batch.toolCalls.length > 0);
+
     const refs = batches.flatMap((batch) => indexer.allocateSummaryRefs(batch));
-    const range = refs.length === 1 ? refs[0].shortId : `${refs[0].shortId}–${refs[refs.length - 1].shortId}`;
+    const range = formatRefRange(refs.map((ref) => ref.shortId));
     const summaryText = wrapSummaryForContext(`[pruned ${range}]\n${summary}`);
     const lastBatch = batches[batches.length - 1];
     const toolCalls = batches.flatMap((batch) => batch.toolCalls);
@@ -192,6 +228,7 @@ export default function (pi: ExtensionAPI) {
       turnIndex: lastBatch.turnIndex,
       timestamp: lastBatch.timestamp,
       ownSummary: true,
+      keptRefs,
     };
     if (delivery === "runtime") {
       pi.sendMessage({ customType: CUSTOM_TYPE_SUMMARY, content: summaryText, display: false, details }, { deliverAs: "steer" });
@@ -203,13 +240,23 @@ export default function (pi: ExtensionAPI) {
       for (const batch of batches) persistBatchIndex(batch, appendEntry);
     }
 
-    const lastTC = lastBatch.toolCalls[lastBatch.toolCalls.length - 1];
     const rawCharCount = toolCalls.reduce((sum, tc) => sum + tc.resultText.length + JSON.stringify(tc.args ?? {}).length, 0);
+    const result: FlushResult = { ok: true, reason: "flushed", batchCount: batches.length, toolCallCount: toolCalls.length, rawCharCount, summaryCharCount: summaryText.length, range, keptRange: keptRefs.length > 0 ? formatRefRange(keptRefs.map((ref) => ref.shortId)) : undefined };
+
+    // The frontier makes later captures skip everything up to it. With kept results it may only reach the last
+    // pruned call before the first kept one, or a kept result could never be pruned later.
+    const firstKept = pendingCalls.findIndex(({ tc }) => keptIds.has(tc.toolCallId));
+    const frontierCall = firstKept < 0 ? pendingCalls[pendingCalls.length - 1] : pendingCalls[firstKept - 1];
+    if (!frontierCall) {
+      setPruneStatusWidget(ctx, currentConfig.value, statsAccum.getStats());
+      return result;
+    }
+    const { tc: lastTC, batch: frontierBatch } = frontierCall;
     const frontierSnapshot: PruneFrontier = {
       lastAttemptedToolCallId: lastTC.toolCallId,
       lastAttemptedToolName: lastTC.toolName,
-      lastAttemptedTurnIndex: lastBatch.turnIndex,
-      lastAttemptedTimestamp: lastBatch.timestamp,
+      lastAttemptedTurnIndex: frontierBatch.turnIndex,
+      lastAttemptedTimestamp: frontierBatch.timestamp,
       attemptedBatchCount: batches.length,
       attemptedToolCallCount: toolCalls.length,
       rawCharCount,
@@ -220,7 +267,7 @@ export default function (pi: ExtensionAPI) {
     if (delivery === "runtime") frontier.persist(pi);
     else appendEntry(CUSTOM_TYPE_FRONTIER, frontierSnapshot);
     setPruneStatusWidget(ctx, currentConfig.value, statsAccum.getStats());
-    return { ok: true, reason: "flushed", batchCount: batches.length, toolCallCount: toolCalls.length, rawCharCount, summaryCharCount: summaryText.length, range };
+    return result;
   };
 
   // Summarizes + indexes all pending batches.
@@ -288,7 +335,7 @@ export default function (pi: ExtensionAPI) {
         options.onBatchTextProgress?.(index, total, batch, receivedChars);
       };
 
-      if (options.summary !== undefined) return persistOwnSummary(ctx, batches, options.summary.trim(), delivery, appendEntry, appendSummaryMessage);
+      if (options.summary !== undefined) return persistOwnSummary(ctx, batches, options.summary.trim(), delivery, appendEntry, appendSummaryMessage, options.keep);
 
       // Summarize batches according to config.batchExecution (parallel by default,
       // or serial when opted in via settings).

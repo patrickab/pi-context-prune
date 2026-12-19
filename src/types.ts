@@ -88,11 +88,24 @@ export const CONTEXT_TAG_TOOL_NAMES = ["context_checkpoint", "context_tag"] as c
 export const AGENTIC_AUTO_SYSTEM_PROMPT = `[Context Prune — Agentic Auto Mode]
 context_prune replaces finished tool calls in context with a summary you write yourself, in its \`summary\` argument.
 
-When to prune:
-- At a task boundary: every pending tool call belongs to one finished task or investigation. Prune it before switching tasks.
-- Usually after about 8–12 related tool calls. Not after 2–3 (it costs prompt cache), not mid-task while you still need the raw outputs.
+A prune replaces all pending tool calls except those whose refs you list in \`keep\`. Kept results stay raw and pending, and a later prune covers them once they no longer serve.
+
+Decision rule: a tool result stays raw only while the next step needs its exact text (code you are about to edit, an error you are still debugging, values you will copy). Age does not matter. Anything needed only for what it showed fits in a summary line.
+
+When to prune: once a batch of results has answered the question it was gathered for (a subtask, an investigation, a fix that now passes). One prune per answered question, not per call.
+- Prune everything that batch read; \`keep\` what the next steps still need word for word.
+- Fallback: about 15 pending results with no answered question yet: prune what is settled.
+- Not after 2–3 calls: each prune costs a summary and a prompt-cache rebuild, so one summary over 20 calls beats several small ones.
+- Not later than needed: the rebuild grows with the age of the oldest pruned call, and stale output degrades your reasoning.
+
+For each pending result:
+- Needed word for word: put its ref in \`keep\`.
+- Needed for what it showed: one fact line in the summary.
+- Dead end, superseded read, a file since edited: drop it.
+- Tiebreak: prune what is cheap to re-read (a file on disk); keep what is expensive or impossible to reproduce (long test runs, web fetches), raw or in the summary.
 
 What the summary holds:
+- Test each line: would you need it later to answer a question or act correctly? If not, drop it.
 - Only what your replies to the user do not already say: they stay in context.
 - Keep: exact paths, values, commands and error text; pitfalls and what fixes them; decisions, why, and what they overturned; what is still open or unverified.
 - Drop: each step taken and failed attempts that teach nothing; file contents already written to disk; reads that turned out irrelevant.
@@ -383,6 +396,8 @@ export interface FlushOptions {
    * runs: one summary message carries this text for all pending batches.
    */
   summary?: string;
+  /** Refs (e.g. t12) of pending results `context_prune` leaves raw and pending; only used with `summary`. */
+  keep?: string[];
   /**
    * Abort signal — when fired the in-flight summarization is cancelled and
    * `flushPending` returns `{ ok: false, reason: "aborted" }` without advancing

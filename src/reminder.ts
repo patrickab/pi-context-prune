@@ -34,7 +34,7 @@ function buildReminderText(count: number): string {
 }
 
 /** Unpruned calls before the first note, and between one note and the next. */
-export const REMINDER_FIRST = 10;
+export const REMINDER_FIRST = 15;
 export const REMINDER_STEP = 5;
 
 function unprunedCallsOf(message: any, indexer: ToolCallIndexer): number {
@@ -43,7 +43,7 @@ function unprunedCallsOf(message: any, indexer: ToolCallIndexer): number {
   for (const block of message.content) {
     if (block?.type !== "toolCall") continue;
     const id = block.toolCallId ?? block.id;
-    if (id && !indexer.isSummarized(id)) count++;
+    if (id && !indexer.isSummarized(id) && !indexer.isKept(id)) count++;
   }
   return count;
 }

@@ -13,7 +13,7 @@ import type { FlushOptions } from "./types.js";
 import { CONTEXT_PRUNE_TOOL_NAME } from "./types.js";
 
 type FlushResult =
-  | { ok: true; reason: "flushed" | "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number; range?: string }
+  | { ok: true; reason: "flushed" | "skipped-oversized"; batchCount: number; toolCallCount: number; rawCharCount: number; summaryCharCount: number; range?: string; keptRange?: string }
   | { ok: false; reason: string; error?: string };
 
 const text = (value: string) => [{ type: "text" as const, text: value }];
@@ -27,7 +27,8 @@ export function registerContextPruneTool(
     label: "Prune Context",
     description:
       "Replace the finished tool calls in context with the summary you pass. " +
-      "Call it at a task boundary, usually after 8–12 related tool calls. " +
+      "Call it once per finished unit of work: at a task boundary, or mid-task once about 10 results are pending. " +
+      "List in `keep` the refs of results whose exact text the next steps still need. " +
       "Pruned originals stay retrievable with context_tree_query by their refs.",
     promptSnippet: "Replace finished tool calls in context with your own summary of them",
     promptGuidelines: [
@@ -43,6 +44,11 @@ export function registerContextPruneTool(
           "what is still open. Drop what your replies already say, each step taken, file contents on disk and irrelevant " +
           "reads. Cite refs inline, e.g. (t32).",
       }),
+      keep: Type.Optional(Type.Array(Type.String(), {
+        description:
+          "Refs (e.g. t12) of pending results whose exact text the next steps still need. They stay raw and pending; " +
+          "a later prune covers them once they no longer serve. Leave them out of the summary.",
+      })),
     }),
 
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -51,13 +57,14 @@ export function registerContextPruneTool(
         return { content: text("Nothing pruned: pass your summary of the pending tool calls in `summary`."), details: { ok: false, reason: "no-summary" } };
       }
       try {
-        const result = await flushFn(ctx, { signal, summary });
+        const keep = Array.isArray(params.keep) ? params.keep.map((ref: string) => ref.trim()).filter(Boolean) : [];
+        const result = await flushFn(ctx, { signal, summary, keep });
         if (!result.ok) {
           const suffix = result.error ? ` (${result.error})` : "";
           return { content: text(`Nothing pruned: ${result.reason}${suffix}.`), details: result };
         }
         return {
-          content: text(`Pruned ${result.range} (${result.toolCallCount} tool calls). Your summary replaces them in context.`),
+          content: text(`Pruned ${result.range} (${result.toolCallCount} tool calls). Your summary replaces them in context.${result.keptRange ? ` Kept raw: ${result.keptRange}.` : ""}`),
           details: result,
         };
       } catch (err: any) {
