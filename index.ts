@@ -715,7 +715,7 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    // Append a small `<pruner-note>` to a few tool results, at positions that
+    // Append a small `<pruner-note>` to a few user messages (turn starts), at positions that
     // never move (see src/reminder.ts), telling the model how many unpruned
     // tool calls are sitting in context. Only active in
     // agentic-auto mode (where the LLM itself decides when to call

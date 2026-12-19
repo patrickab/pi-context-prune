@@ -2,8 +2,10 @@
  * Unpruned tool-call count reminder.
  *
  * Used only in `agentic-auto` mode. Appends a tiny `<pruner-note>` line to a
- * few `ToolResultMessage`s, telling the model how many tool-call results have
- * not been summarized yet, so it calls `context_prune` at a sensible cadence.
+ * few user messages, telling the model how many tool-call results have not been
+ * summarized yet, so it calls `context_prune` at a sensible cadence. The count
+ * is checked only at turn boundaries: never mid-turn, and it never wakes the
+ * agent.
  *
  * A note stays where it was placed. Nothing is stored: each request works out
  * the same positions and the same texts from the message list, so a message
@@ -16,8 +18,10 @@
  * then one every REMINDER_STEP further calls. A prune removes the tool results
  * and their notes with them.
  *
- * Why a tool result and not a message of its own: a synthetic message would
+ * Why a user message and not a message of its own: a synthetic message would
  * break the user/assistant/toolResult alternation, which some providers reject.
+ * Why not a tool result: mid-turn notes interrupt work that has not yet
+ * answered its question.
  */
 
 import type { ToolCallIndexer } from "./indexer.js";
@@ -30,7 +34,7 @@ const PRUNER_NOTE_CLOSE = "</pruner-note>";
  * the model can clearly distinguish it from real tool output.
  */
 function buildReminderText(count: number): string {
-  return `${PRUNER_NOTE_OPEN}${count} unpruned tool call result(s) currently in context. At the end of a task, call context_prune with your summary of them.${PRUNER_NOTE_CLOSE}`;
+  return `${PRUNER_NOTE_OPEN}${count} unpruned tool call result(s) in context. If they answered the questions they were gathered for, call context_prune before other tool calls this turn; \`keep\` what you still need word for word.${PRUNER_NOTE_CLOSE}`;
 }
 
 /** Unpruned calls before the first note, and between one note and the next. */
@@ -49,15 +53,16 @@ function unprunedCallsOf(message: any, indexer: ToolCallIndexer): number {
 }
 
 /**
- * Returns the message list with a `<pruner-note>` appended to the tool results
+ * Returns the message list with a `<pruner-note>` appended to the user messages
  * that carry one, or `messages` itself when none does.
  *
- * A note goes on the last tool result of a turn's results, once the unpruned
- * calls up to there reach the next mark (REMINDER_FIRST, then REMINDER_STEP
- * after the last note). The decision for a message depends only on the
- * messages before it, so appending messages never changes an earlier one.
- * Annotated messages and their `content` arrays are clones: Pi's event payload
- * is not mutated.
+ * Notes go only on user messages: the count is checked when a turn has
+ * finished, and the note is read at the start of the next turn. Nothing is
+ * injected mid-turn and nothing wakes the agent. A user message carries a note
+ * once the unpruned calls before it reach the next mark (REMINDER_FIRST, then
+ * REMINDER_STEP after the last note). The decision for a message depends only
+ * on the messages before it, so appending messages never changes an earlier
+ * one. Annotated messages are clones: Pi's event payload is not mutated.
  */
 export function annotateWithUnprunedCount(messages: any[], indexer: ToolCallIndexer): any[] {
   let count = 0;
@@ -66,11 +71,11 @@ export function annotateWithUnprunedCount(messages: any[], indexer: ToolCallInde
   for (let index = 0; index < messages.length; index++) {
     const message = messages[index];
     count += unprunedCallsOf(message, indexer);
-    if (message?.role !== "toolResult" || !Array.isArray(message.content)) continue;
-    if (messages[index + 1]?.role === "toolResult") continue;
-    if (count < nextMark) continue;
+    if (message?.role !== "user" || count < nextMark) continue;
+    const note = { type: "text", text: buildReminderText(count) };
+    const content = typeof message.content === "string" ? [{ type: "text", text: message.content }, note] : [...(message.content ?? []), note];
     out ??= messages.slice();
-    out[index] = { ...message, content: [...message.content, { type: "text", text: buildReminderText(count) }] };
+    out[index] = { ...message, content };
     nextMark = count + REMINDER_STEP;
   }
   return out ?? messages;

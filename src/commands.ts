@@ -135,7 +135,7 @@ Usage:
 
 Agentic-auto reminder:
   When prune-on is 'agentic-auto' and remindUnprunedCount is true (default), the
-  extension appends a tiny <pruner-note> line to the last toolResult before each
+  extension appends a tiny <pruner-note> line to the user message that starts a turn, before each
   LLM call telling the model how many unpruned tool calls have piled up. This
   helps the LLM decide when to call context_prune. Toggle via /pruner settings.
   This setting has no effect in any other prune-on mode.

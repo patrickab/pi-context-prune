@@ -35,7 +35,7 @@ pi-context-prune/
     ├── summarizer.ts              # LLM call that summarizes a CapturedBatch to markdown
     ├── indexer.ts                 # Runtime Map<toolCallId, ToolCallRecord> + session persistence
     ├── pruner.ts                  # Filter context event messages (removes summarized ToolResultMessages)
-    ├── reminder.ts                # Append <pruner-note> reminder to last toolResult (agentic-auto only)
+    ├── reminder.ts                # Append <pruner-note> reminder to user messages at turn starts (agentic-auto only)
     ├── query-tool.ts              # Register the context_tree_query tool for recovering pruned outputs
     ├── context-prune-tool.ts      # Register the context_prune tool for agentic-auto mode
     ├── tree-browser.ts            # TreeBrowser TUI component + buildPruneTree for /pruner tree
@@ -60,7 +60,7 @@ Wires all modules together and registers Pi event handlers:
 - **`message_end`** — when mode is `agent-message` and the message is a final text-only assistant response (no tool calls), calls `flushPending` with `delivery: "session"`. This is the primary flush path for `agent-message` mode.
 - **`agent_end`** — safety net: if pending batches still remain (e.g. because no `message_end` fired before session shutdown), updates the status widget to show the pending count. Does **not** attempt a best-effort LLM call here to avoid starting async work after Pi may have already disposed the session.
 - **`before_agent_start`** — when mode is `agentic-auto` and pruning is enabled, appends `AGENTIC_AUTO_SYSTEM_PROMPT` to the system prompt so the LLM knows when and how to call `context_prune`.
-- **`context`** — filters the message array sent to the LLM, removing `ToolResultMessage` entries that have been summarized. Additionally, when `pruneOn === "agentic-auto"` and `remindUnprunedCount` is true, appends a `<pruner-note>` reminder to the last toolResult telling the LLM how many unpruned tool calls are currently in context. Returns `undefined` (no change) if neither pruning nor annotation modified the list.
+- **`context`** — filters the message array sent to the LLM, removing `ToolResultMessage` entries that have been summarized. Additionally, when `pruneOn === "agentic-auto"` and `remindUnprunedCount` is true, appends a `<pruner-note>` reminder to the user message that starts a turn, once enough unpruned calls piled up, telling the LLM how many unpruned tool calls are currently in context. Returns `undefined` (no change) if neither pruning nor annotation modified the list.
 
 ### `src/types.ts` — Shared types and constants
 Single source of truth for all interfaces and constants:
@@ -130,7 +130,7 @@ Maintains the runtime `Map<toolCallId, ToolCallRecord>` and handles session pers
 
 ### `src/reminder.ts` — Unpruned-count reminder (agentic-auto only)
 - **`countUnprunedToolCalls(messages, indexer)`** — walks `AssistantMessage` `toolCall` content blocks and counts those whose id is NOT in the indexer.
-- **`buildReminderText(count)`** — returns `<pruner-note>N unpruned tool call result(s) currently in context. Consider calling context_prune after a logical batch of 8–12 related tool calls.</pruner-note>`.
+- **`buildReminderText(count)`** — returns the `<pruner-note>` text: the unpruned count and "call context_prune before other tool calls this turn if they answered their questions; `keep` what you still need".
 - **`annotateWithUnprunedCount(messages, count)`** — if the last message is a `ToolResultMessage`, returns a shallow-cloned list with a `text` content block appended carrying the reminder. Otherwise returns `messages` unchanged. Wired from `index.ts`'s `context` handler, gated on `enabled && pruneOn === "agentic-auto" && remindUnprunedCount`. Annotating only the tail of the last toolResult preserves role alternation and keeps the static prompt-cache prefix intact.
 
 ### `src/query-tool.ts` — `context_tree_query` tool
