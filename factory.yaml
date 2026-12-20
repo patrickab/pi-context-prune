@@ -1,0 +1,5 @@
+# Agent factory settings for pi-context-prune, a Pi package installed from git (pi update).
+hooks:
+  # Makes the landing live in production (gigachad-bot redeploy.sh deploy_upstream).
+  after_land:
+    - [bash, -c, 'exec "$HOME/git/gigachad-bot/redeploy.sh" landed pi-context-prune "$FACTORY_REPO" "$FACTORY_BRANCH" "$FACTORY_COMMIT"']
