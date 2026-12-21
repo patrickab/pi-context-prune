@@ -117,3 +117,13 @@ test('a host that hides the pruning tools also hides their prompt, refs and remi
   pi.setActiveTools([...pi.getActiveTools(), 'context_prune']);
   assert.match((await handlers.before_agent_start({ systemPrompt: 'base' }, context([]))).systemPrompt, /Context Prune/);
 });
+
+test('a turn another extension starts before session_start ran still goes out pruned and with the prompt', async () => {
+  const { pi, handlers } = fakePi();
+  extension(pi);
+  // No session_start yet: the config must load before the request is shaped, not fall back to the defaults (off).
+  const result = await handlers.context({ messages }, context([]));
+  assert.ok(result, 'the context hook shaped the request');
+  assert.match(text(result.messages[2]), /\[ref t1\]/);
+  assert.match((await handlers.before_agent_start({ systemPrompt: 'base' }, context([]))).systemPrompt, /Context Prune/);
+});

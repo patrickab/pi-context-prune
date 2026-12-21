@@ -69,6 +69,19 @@ export default function (pi: ExtensionAPI) {
 
   // Pending batches — accumulated until the prune trigger fires
   const pendingBatches: CapturedBatch[] = [];
+
+  // The session's config loads asynchronously in session_start. Until it has, currentConfig holds the defaults
+  // (pruning off), so a turn another extension starts from its own session_start would go out with the whole
+  // unpruned, unfolded history. Every handler that shapes a request awaits this load first.
+  let configLoad: Promise<void> | undefined;
+  const ensureConfig = (ctx: ExtensionContext): Promise<void> =>
+    (configLoad ??= (async () => {
+      // Load effective config (defaults -> global -> trusted project), migrating legacy v2 keys in place.
+      const trustedProject = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false;
+      currentConfig.value = await loadConfig({ cwd: ctx.cwd, trustedProject, persistMigration: true });
+      // Toggle context_prune tool activation for agentic-auto mode
+      syncToolActivation();
+    })());
   let isFlushing = false;
   let usageWarningSessionId: string | undefined;
   const notifyUsageError = (ctx: ExtensionContext, sessionId: string, error: unknown) => {
@@ -541,13 +554,9 @@ export default function (pi: ExtensionAPI) {
 
   // ── session_start: restore config + index + stats ────────────────────────────────
   pi.on("session_start", async (_event, ctx) => {
-    // Load effective config (defaults -> global -> trusted project), migrating legacy v2 keys in place.
-    const trustedProject = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : false;
-    currentConfig.value = await loadConfig({
-      cwd: ctx.cwd,
-      trustedProject,
-      persistMigration: true,
-    });
+    // A new session may have another cwd: load its config afresh.
+    configLoad = undefined;
+    await ensureConfig(ctx);
 
     // Rebuild in-memory index, stats accumulator and prune frontier from persisted session entries
     hydrateFromSession(ctx);
@@ -557,9 +566,6 @@ export default function (pi: ExtensionAPI) {
 
     // Update footer status
     setPruneStatusWidget(ctx, currentConfig.value, statsAccum.getStats());
-
-    // Toggle context_prune tool activation for agentic-auto mode
-    syncToolActivation();
 
     if (currentConfig.value.showStartupNotice) {
       ctx.ui.notify(
@@ -668,6 +674,7 @@ export default function (pi: ExtensionAPI) {
 
   // ── context: prune summarized tool results from next LLM call ─────────────
   pi.on("context", async (event, ctx) => {
+    await ensureConfig(ctx);
     if (!currentConfig.value.enabled) return undefined;
 
     // A turn can start before our session_start handler has run (see hydrateFromSession).
@@ -733,7 +740,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   // ── before_agent_start: inject system prompt for agentic-auto mode ───────────
-  pi.on("before_agent_start", async (event, _ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
+    await ensureConfig(ctx);
     const parts = [pruneToolActive() ? AGENTIC_AUTO_SYSTEM_PROMPT : "", foldToolActive() ? FOLD_SYSTEM_PROMPT : ""].filter(Boolean);
     if (parts.length === 0) return undefined;
     return { systemPrompt: [event.systemPrompt ?? "", ...parts].join("\n\n") };
