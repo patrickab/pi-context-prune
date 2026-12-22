@@ -14,7 +14,7 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { formatSummarizerModel, loadConfig } from "./src/config.js";
+import { SETTINGS_PATH, formatSummarizerModel, hasGlobalSettingsFile, loadConfig } from "./src/config.js";
 import { captureBatch, captureUnindexedBatchesFromSession, groupBatchesByMode } from "./src/batch-capture.js";
 import { summarizeBatches } from "./src/summarizer.js";
 import { ToolCallIndexer } from "./src/indexer.js";
@@ -571,6 +571,16 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify(
         `pruner loaded — pruning ${currentConfig.value.enabled ? "ON" : "OFF"} | model: ${formatSummarizerModel(currentConfig.value.summarizerModel)}`,
         "info"
+      );
+    }
+
+    // Without the global file the defaults leave pruning silently off, and a long session resends its whole
+    // history. User-only notice: nothing reaches the session or the model's context.
+    const isOffForMissingSettings = !hasGlobalSettingsFile() && !currentConfig.value.enabled;
+    if (isOffForMissingSettings) {
+      ctx.ui.notify(
+        `pruner: pruning is OFF because its settings file is missing — expected at ${SETTINGS_PATH}. Run /pruner on to create it.`,
+        "warning"
       );
     }
   });

@@ -1,3 +1,12 @@
+/**
+ * Settings schema and persistence for context-prune, built on pi-extension-settings-tui.
+ *
+ * - Effective config: defaults -> global (<agentDir>/context-prune/settings.json) -> trusted project override
+ * - Files hold override-only diffs, so a missing key means "default", not "unset by the user"
+ * - The agent dir is resolved once at import (getAgentDir honors PI_CODING_AGENT_DIR)
+ * - Used by index.ts (load at session_start) and commands.ts (/pruner settings and subcommands)
+ */
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
@@ -22,6 +31,14 @@ const SETTINGS_FILE = "context-prune/settings.json";
 
 /** Path to the extension's global settings file. */
 export const SETTINGS_PATH = join(getAgentDir(), "context-prune", "settings.json");
+
+/**
+ * Whether the global settings file exists on disk.
+ * Its keys cannot tell: the store writes override-only diffs, so an existing file may omit `enabled`.
+ */
+export function hasGlobalSettingsFile(): boolean {
+  return existsSync(SETTINGS_PATH);
+}
 
 const PRUNE_MODE_GUIDANCE: Record<PruneOn, string> = {
   "every-turn":
